@@ -56,11 +56,15 @@ def train(args=None):
     torch.backends.cudnn.deterministic = args.torch_deterministic
 
     device = torch.device("cuda" if torch.cuda.is_available() and args.cuda else "cpu")
+    print(f"PyTorch device: {device}", flush=True)
 
     # env setup
-    envs = gym.vector.SyncVectorEnv([make_env(args.env_id, args.seed, 0, args.capture_video, run_name, args)])
+    # Gymnasium 0.29 resets immediately; request that same behavior on 1.2.
+    vector_options = {"autoreset_mode": gym.vector.AutoresetMode.SAME_STEP} if hasattr(gym.vector, "AutoresetMode") else {}
+    envs = gym.vector.SyncVectorEnv([make_env(args.env_id, args.seed, 0, args.capture_video, run_name, args)], **vector_options)
     test_envs = gym.vector.SyncVectorEnv(
-        [make_env(args.env_id, args.seed + 10_000 + i, i, False, run_name, args) for i in range(10)]
+        [make_env(args.env_id, args.seed + 10_000 + i, i, False, run_name, args) for i in range(10)],
+        **vector_options,
     )
     assert isinstance(envs.single_action_space, gym.spaces.Box), "only continuous action space is supported"
 
@@ -89,10 +93,11 @@ def train(args=None):
     else:
         alpha = args.alpha
 
-    envs.single_observation_space.dtype = np.float32
+    obs_space = envs.single_observation_space
+    replay_space = gym.spaces.Box(obs_space.low.astype(np.float32), obs_space.high.astype(np.float32), dtype=np.float32)
     rb = ReplayBuffer(
         args.buffer_size,
-        envs.single_observation_space,
+        replay_space,
         envs.single_action_space,
         device,
         handle_timeout_termination=False,
@@ -119,17 +124,19 @@ def train(args=None):
 
         # TRY NOT TO MODIFY: record rewards for plotting purposes
         if "final_info" in infos:
-            for info in infos["final_info"]:
-                print(f"global_step={global_step}, episodic_return={info['episode']['r']}")
-                writer.add_scalar("charts/episodic_return", info["episode"]["r"], global_step)
-                writer.add_scalar("charts/episodic_length", info["episode"]["l"], global_step)
-                break
+            final = infos["final_info"]
+            episode = final["episode"] if isinstance(final, dict) else final[0]["episode"]
+            episode_return = np.asarray(episode["r"]).item()
+            print(f"global_step={global_step}, episodic_return={episode_return}")
+            writer.add_scalar("charts/episodic_return", episode_return, global_step)
+            writer.add_scalar("charts/episodic_length", np.asarray(episode["l"]).item(), global_step)
 
         # TRY NOT TO MODIFY: save data to reply buffer; handle `final_observation`
         real_next_obs = next_obs.copy()
         for idx, trunc in enumerate(truncations):
             if trunc:
-                real_next_obs[idx] = infos["final_observation"][idx]
+                key = "final_obs" if "final_obs" in infos else "final_observation"
+                real_next_obs[idx] = infos[key][idx]
         rb.add(obs, real_next_obs, actions, rewards, terminations, infos)
 
         # TRY NOT TO MODIFY: CRUCIAL step easy to overlook
